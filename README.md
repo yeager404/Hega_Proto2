@@ -165,7 +165,14 @@ larger datasets.
 
 ## Architecture
 
-See `docs/architecture.md`, `docs/query-lifecycle.md`, `docs/security-model.md`.
+See [`docs/project-overview.md`](docs/project-overview.md) for the complete
+Prototype 1 + Prototype 2 architecture and execution flow.
+
+Focused references:
+
+- [`docs/architecture.md`](docs/architecture.md)
+- [`docs/query-lifecycle.md`](docs/query-lifecycle.md)
+- [`docs/security-model.md`](docs/security-model.md)
 
 ## Security Notice
 
