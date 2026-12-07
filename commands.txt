@@ -1,0 +1,49 @@
+# Step 0: Build Commands
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j"$(nproc)"
+
+
+# Step 1: generate FHE keys and encrypt the database (client-side)
+./bin/prototype2_client --setup
+
+# Step 2: start the server (Terminal 1)
+./bin/prototype2_server --port 7777
+
+# Step 3: start the client (Terminal 2)
+./bin/prototype2_client --port 7777
+
+
+# Creating tables
+
+CREATE TABLE professor (
+    id INT64,
+    name STRING(16),
+    department_id INT64,
+    salary INT64
+);
+
+INSERT INTO professor (id, name, department_id, salary)
+VALUES (1, 'DrSmith', 1, 95), (2, 'DrJones', 2, 110);
+
+
+# QUERY
+
+SELECT id, salary FROM employees WHERE id = 10 AND age > 3;
+
+SELECT * FROM employees WHERE age >= 5 ORDER BY salary DESC LIMIT 3;
+
+SELECT id, age FROM employees WHERE id != 5 ORDER BY age ASC;
+
+SELECT id, name FROM employees WHERE name = 'Alice';
+
+SELECT e.id, e.name, d.department_name
+FROM employees AS e
+JOIN departments AS d ON e.department_id = d.id;
+
+
+
+SELECT e.id, e.age, d.department_name
+FROM employees e
+JOIN departments d ON e.department_id = d.id
+WHERE e.age > 5;
+
