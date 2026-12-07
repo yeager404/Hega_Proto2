@@ -6,6 +6,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "proto2/catalog.h"
 
 namespace proto2 {
 
@@ -118,6 +119,22 @@ struct SelectStatement {
     int64_t                   limitCount{-1}; // -1 if no LIMIT
 
     std::string toSQL() const;
+};
+
+struct CreateTableStatement {
+    TableSchema schema;
+};
+
+struct InsertValue {
+    bool isString{false};
+    int64_t intValue{0};
+    std::string stringValue;
+};
+
+struct InsertStatement {
+    std::string tableName;
+    std::vector<std::string> columns;
+    std::vector<std::vector<InsertValue>> rows;
 };
 
 } // namespace proto2

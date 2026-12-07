@@ -14,6 +14,7 @@
 #include "proto2/parser.h"
 #include <cctype>
 #include <algorithm>
+#include <limits>
 
 namespace proto2 {
 
@@ -33,6 +34,52 @@ SelectStatement SQLParser::parse(const std::string& sql) {
     if (!atEnd())
         throw ParseError("Unexpected token at position " + std::to_string(pos_) +
                          ": '" + std::string(1, peek()) + "'");
+    return stmt;
+}
+
+bool SQLParser::isCreateTable(const std::string& sql) {
+    size_t pos = 0;
+    while (pos < sql.size() && std::isspace((unsigned char)sql[pos])) ++pos;
+    const std::string keyword = "CREATE";
+    if (sql.size() - pos < keyword.size()) return false;
+    for (size_t i = 0; i < keyword.size(); ++i)
+        if (std::toupper((unsigned char)sql[pos + i]) != keyword[i]) return false;
+    pos += keyword.size();
+    return pos == sql.size() || std::isspace((unsigned char)sql[pos]);
+}
+
+bool SQLParser::isInsert(const std::string& sql) {
+    size_t pos = 0;
+    while (pos < sql.size() && std::isspace((unsigned char)sql[pos])) ++pos;
+    const std::string keyword = "INSERT";
+    if (sql.size() - pos < keyword.size()) return false;
+    for (size_t i = 0; i < keyword.size(); ++i)
+        if (std::toupper((unsigned char)sql[pos + i]) != keyword[i]) return false;
+    pos += keyword.size();
+    return pos == sql.size() || std::isspace((unsigned char)sql[pos]);
+}
+
+CreateTableStatement SQLParser::parseCreateTable(const std::string& sql) {
+    src_ = sql;
+    pos_ = 0;
+    auto stmt = parseCreate();
+    skipWS();
+    if (!atEnd() && peek() == ';') consume();
+    skipWS();
+    if (!atEnd())
+        throw ParseError("Unexpected token at position " + std::to_string(pos_));
+    return stmt;
+}
+
+InsertStatement SQLParser::parseInsert(const std::string& sql) {
+    src_ = sql;
+    pos_ = 0;
+    auto stmt = parseInsertStatement();
+    skipWS();
+    if (!atEnd() && peek() == ';') consume();
+    skipWS();
+    if (!atEnd())
+        throw ParseError("Unexpected token at position " + std::to_string(pos_));
     return stmt;
 }
 
@@ -79,10 +126,23 @@ int64_t SQLParser::consumeInt() {
     if (!atEnd() && peek() == '-') { neg = true; consume(); }
     if (atEnd() || !std::isdigit((unsigned char)peek()))
         throw ParseError("Expected integer at position " + std::to_string(pos_));
-    int64_t v = 0;
-    while (!atEnd() && std::isdigit((unsigned char)src_[pos_]))
-        v = v * 10 + (src_[pos_++] - '0');
-    return neg ? -v : v;
+    uint64_t magnitude = 0;
+    while (!atEnd() && std::isdigit((unsigned char)src_[pos_])) {
+        const auto digit = static_cast<uint64_t>(src_[pos_++] - '0');
+        if (magnitude > (std::numeric_limits<uint64_t>::max() - digit) / 10)
+            throw ParseError("Integer literal is out of range");
+        magnitude = magnitude * 10 + digit;
+    }
+    const auto maxMagnitude = neg
+        ? static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1
+        : static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+    if (magnitude > maxMagnitude)
+        throw ParseError("Integer literal is out of range");
+    if (neg) {
+        if (magnitude == maxMagnitude) return std::numeric_limits<int64_t>::min();
+        return -static_cast<int64_t>(magnitude);
+    }
+    return static_cast<int64_t>(magnitude);
 }
 
 std::string SQLParser::consumeString() {
@@ -150,6 +210,7 @@ SelectStatement SQLParser::parseSelect() {
         join.condition = parseExpr();
         stmt.joins.push_back(std::move(join));
     }
+
     skipWS();
     if (tryKeyword("WHERE"))
         stmt.whereClause = parseExpr();
@@ -165,6 +226,87 @@ SelectStatement SQLParser::parseSelect() {
         if (stmt.limitCount < 0)
             throw ParseError("LIMIT value must be non-negative");
     }
+    return stmt;
+}
+
+CreateTableStatement SQLParser::parseCreate() {
+    expectKeyword("CREATE");
+    expectKeyword("TABLE");
+    CreateTableStatement stmt;
+    stmt.schema.tableId = consumeIdent();
+    expectChar('(');
+    while (true) {
+        ColumnSchema column;
+        column.name = consumeIdent();
+        auto type = consumeIdent();
+        auto upper = toUpper(type);
+        if (upper == "INT64") {
+            column.type = DataType::INT64;
+        } else if (upper == "STRING") {
+            expectChar('(');
+            auto length = consumeInt();
+            if (length <= 0 || length > 1024)
+                throw ParseError("STRING length must be between 1 and 1024");
+            column.type = DataType::STRING;
+            column.maxLength = static_cast<size_t>(length);
+            expectChar(')');
+        } else {
+            throw ParseError("Unsupported column type '" + type + "'");
+        }
+        if (stmt.schema.hasColumn(column.name))
+            throw ParseError("Duplicate column '" + column.name + "'");
+        stmt.schema.columns.push_back(std::move(column));
+        skipWS();
+        if (peek() == ')') {
+            consume();
+            break;
+        }
+        expectChar(',');
+    }
+    if (stmt.schema.columns.empty())
+        throw ParseError("CREATE TABLE requires at least one column");
+    return stmt;
+}
+
+InsertStatement SQLParser::parseInsertStatement() {
+    expectKeyword("INSERT");
+    expectKeyword("INTO");
+    InsertStatement stmt;
+    stmt.tableName = consumeIdent();
+    expectChar('(');
+    stmt.columns.push_back(consumeIdent());
+    while (true) {
+        skipWS();
+        if (peek() == ')') { consume(); break; }
+        expectChar(',');
+        stmt.columns.push_back(consumeIdent());
+    }
+    expectKeyword("VALUES");
+    while (true) {
+        expectChar('(');
+        std::vector<InsertValue> row;
+        row.push_back({});
+        for (size_t i = 0; i < stmt.columns.size(); ++i) {
+            if (i > 0) {
+                expectChar(',');
+                row.push_back({});
+            }
+            skipWS();
+            if (peek() == '\'') {
+                row.back().isString = true;
+                row.back().stringValue = consumeString();
+            } else {
+                row.back().intValue = consumeInt();
+            }
+        }
+        expectChar(')');
+        stmt.rows.push_back(std::move(row));
+        skipWS();
+        if (atEnd() || peek() != ',') break;
+        consume();
+    }
+    if (stmt.rows.empty())
+        throw ParseError("INSERT requires at least one row");
     return stmt;
 }
 

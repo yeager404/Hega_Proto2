@@ -13,21 +13,33 @@ cmake .. -DCMAKE_BUILD_TYPE=Release
 cmake --build . -j$(nproc)
 
 # Step 1: generate FHE keys and encrypt the database (client-side)
-./bin/prototype2_client --setup \
-    --keys-dir /tmp/p2_keys \
-    --data-dir /tmp/p2_data
+./bin/prototype2_client --setup
 
 # Step 2: start the server (Terminal 1)
-./bin/prototype2_server \
-    --keys-dir /tmp/p2_keys \
-    --data-dir /tmp/p2_data \
-    --port 7777
+./bin/prototype2_server --port 7777
 
 # Step 3: start the client (Terminal 2)
-./bin/prototype2_client \
-    --keys-dir /tmp/p2_keys \
-    --port 7777
+./bin/prototype2_client --port 7777
 ```
+
+By default, persistent keys, encrypted tables, and catalog metadata are stored
+under `./data/`:
+
+```text
+data/
+├── keys/
+│   ├── cryptocontext.bin
+│   ├── key-public.bin
+│   ├── key-eval-mult.bin
+│   └── client/key-private.bin
+└── database/
+    ├── catalog.txt
+    └── <encrypted table data>
+```
+
+The setup command reuses an existing complete keyset and does not re-encrypt
+tables that are already present. If encrypted data exists but the keyset is
+incomplete, setup stops instead of generating incompatible keys.
 
 Then at the `SQL>` prompt:
 
@@ -67,6 +79,62 @@ cd build && ctest --output-on-failure
 ```
 
 ## Supported SQL
+
+### Data definition (DDL)
+
+The first supported DML/DDL-style operation is table creation:
+
+```sql
+CREATE TABLE projects (
+    id INT64,
+    name STRING(32),
+    budget INT64
+);
+```
+
+`CREATE TABLE` supports `INT64` and fixed-width `STRING(n)` columns. The table
+schema is sent to the server, persisted in `data/database/catalog.txt`, and
+loaded again after server restarts. Creating an existing table returns an
+error.
+
+Example:
+
+```sql
+CREATE TABLE professor (
+    id INT64,
+    name STRING(16),
+    department_id INT64,
+    salary INT64
+);
+```
+
+### Data insertion (DML)
+
+```sql
+INSERT INTO projects (id, name, budget)
+VALUES (1, 'Alpha', 1000), (2, 'Beta', 2000);
+```
+
+The client validates each value against the local catalog, encodes fixed-width
+strings into physical character columns, encrypts every value with the client
+FHE context, and sends only serialized ciphertexts to the server. The server
+assigns the next encrypted chunk and row offset, then stores the ciphertexts
+using the same encrypted columnar filesystem storage used by the initial
+datasets. The server never receives or decrypts inserted values.
+
+The current implementation requires every table column to be listed and limits
+one `INSERT` statement to one encrypted chunk (`slotCount` rows). `NULL`,
+defaults, and partial-column inserts are not supported yet. Integer values are
+restricted to `[0, 128]`, strings must be ASCII and fit their declared
+`STRING(n)` width, and oversized integer literals are rejected before
+encryption.
+
+Example:
+
+```sql
+INSERT INTO professor (id, name, department_id, salary)
+VALUES (1, 'DrSmith', 1, 95), (2, 'DrJones', 2, 110);
+```
 
 ```sql
 SELECT col1, col2, ...   -- or SELECT *
@@ -145,6 +213,12 @@ Values must be in [0, 128] due to BFV plaintext modulus p=257.
 String columns use fixed-width ASCII encoding. String predicates currently
 support `=` and `!=`; the configured sample columns support up to 16 ASCII
 characters. Unicode, `LIKE`, and string ordering are not supported.
+
+Each networked `SELECT`, `CREATE TABLE`, and `INSERT` request also carries a
+non-secret cryptographic bundle containing the fixed BFV context, public key,
+evaluation key, and parameter metadata. The server compares this bundle with
+its fixed database context before processing the request. The private key is
+never included in the bundle or sent over the network.
 
 ## Unsupported (Future Work)
 

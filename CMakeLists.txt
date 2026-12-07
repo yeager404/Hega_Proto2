@@ -55,7 +55,10 @@ add_library(proto2 STATIC
     semantic/semantic.cpp
     planner/planner.cpp
     crypto/crypto_context.cpp
+    crypto/crypto_bundle.cpp
     query/query_package.cpp
+    query/ddl.cpp
+    query/insert.cpp
     query/query_encryptor.cpp
     query/query_validator.cpp
     execution/query_executor.cpp

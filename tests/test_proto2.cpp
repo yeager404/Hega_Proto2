@@ -3,6 +3,9 @@
 #include "proto2/ast.h"
 #include "proto2/catalog.h"
 #include "proto2/crypto_context.h"
+#include "proto2/crypto_bundle.h"
+#include "proto2/ddl.h"
+#include "proto2/insert.h"
 #include "proto2/parser.h"
 #include "proto2/planner.h"
 #include "proto2/query_encryptor.h"
@@ -51,6 +54,54 @@ protected:
 
 std::shared_ptr<ClientCryptoContext> FHEFixture::clientCtx_;
 std::string FHEFixture::keysDir_;
+
+TEST_F(FHEFixture, InsertRequestRoundTripKeepsEncryptedValues) {
+    InsertRequest original;
+    original.queryId = "insert-test-1";
+    original.tableName = "projects";
+    original.rowCount = 2;
+
+    proto1::PlaintextVector values;
+    values.values = {41, 42};
+    values.values.resize(clientCtx_->slotCount(), 0);
+    proto1::EncryptedColumnChunk column;
+    column.meta.tableId = "projects";
+    column.meta.columnId = "id";
+    column.meta.logicalRowCount = 2;
+    column.meta.paramSetId = clientCtx_->paramSetId();
+    column.meta.keyId = "key-0";
+    column.meta.slotCount = clientCtx_->slotCount();
+    column.meta.ciphertextCount = 1;
+    column.ciphertexts.push_back(clientCtx_->keyCtxPtr()->encrypt(values));
+    original.columns.push_back(std::move(column));
+
+    const auto encoded = original.serialize();
+    const auto decoded = InsertRequest::deserialize(
+        encoded, *clientCtx_->keyCtxPtr());
+    ASSERT_EQ(decoded.columns.size(), 1u);
+    EXPECT_EQ(decoded.columns[0].meta.tableId, "projects");
+    EXPECT_EQ(decoded.columns[0].meta.columnId, "id");
+    const auto plaintext = clientCtx_->keyCtxPtr()->decrypt(
+        *decoded.columns[0].ciphertexts[0], 2);
+    ASSERT_EQ(plaintext.values.size(), 2u);
+    EXPECT_EQ(plaintext.values[0], 41);
+    EXPECT_EQ(plaintext.values[1], 42);
+}
+
+TEST_F(FHEFixture, CryptoBundleContainsNoPrivateKeyMaterial) {
+    const auto bundle = CryptoBundle::load(keysDir_);
+    const auto encoded = bundle.serialize();
+    const auto decoded = CryptoBundle::deserialize(encoded);
+
+    EXPECT_TRUE(bundle.matches(decoded));
+    EXPECT_FALSE(bundle.cryptoContext.empty());
+    EXPECT_FALSE(bundle.publicKey.empty());
+    EXPECT_FALSE(bundle.evalMultKey.empty());
+    EXPECT_EQ(bundle.paramSetId, "bfv-257-depth12");
+    EXPECT_EQ(bundle.slotCount, clientCtx_->slotCount());
+    EXPECT_EQ(bundle.keyId, "key-0");
+    EXPECT_TRUE(fs::exists(fs::path(keysDir_) / "client/key-private.bin"));
+}
 
 // ── E2E context ───────────────────────────────────────────────────────────
 // Each test gets its own isolated FHE context + storage.
@@ -212,6 +263,139 @@ TEST(ParserTest, SelectColumns) {
     ASSERT_EQ(stmt.projections.size(), 2u);
     EXPECT_EQ(stmt.projections[0], "id");
     EXPECT_EQ(stmt.projections[1], "salary");
+}
+
+TEST(ParserTest, CreateTable) {
+    SQLParser p;
+    auto stmt = p.parseCreateTable(
+        "CREATE TABLE projects (id INT64, name STRING(32), budget INT64);");
+    EXPECT_EQ(stmt.schema.tableId, "projects");
+    ASSERT_EQ(stmt.schema.columns.size(), 3u);
+    EXPECT_EQ(stmt.schema.columns[0].type, DataType::INT64);
+    EXPECT_EQ(stmt.schema.columns[1].type, DataType::STRING);
+    EXPECT_EQ(stmt.schema.columns[1].maxLength, 32u);
+    EXPECT_TRUE(SQLParser::isCreateTable("CREATE TABLE projects (id INT64)"));
+}
+
+TEST(ParserTest, CreateTableRejectsUnsupportedType) {
+    SQLParser p;
+    EXPECT_THROW(p.parseCreateTable("CREATE TABLE projects (active BOOL)"),
+                 ParseError);
+}
+
+TEST(ParserTest, CreateTableRejectsInvalidSchema) {
+    SQLParser p;
+    EXPECT_THROW(
+        p.parseCreateTable("CREATE TABLE projects (id INT64, id STRING(8))"),
+        ParseError);
+    EXPECT_THROW(
+        p.parseCreateTable("CREATE TABLE projects (name STRING(0))"),
+        ParseError);
+    EXPECT_THROW(
+        p.parseCreateTable("CREATE TABLE projects (name STRING(1025))"),
+        ParseError);
+    EXPECT_THROW(p.parseCreateTable("CREATE TABLE projects ()"), ParseError);
+}
+
+TEST(ParserTest, InsertValues) {
+    SQLParser p;
+    const auto stmt = p.parseInsert(
+        "INSERT INTO projects (id, name) VALUES (1, 'Alice'), (2, 'Bob');");
+    EXPECT_EQ(stmt.tableName, "projects");
+    ASSERT_EQ(stmt.columns.size(), 2u);
+    ASSERT_EQ(stmt.rows.size(), 2u);
+    EXPECT_EQ(stmt.rows[0][0].intValue, 1);
+    EXPECT_TRUE(stmt.rows[0][1].isString);
+    EXPECT_EQ(stmt.rows[0][1].stringValue, "Alice");
+    EXPECT_EQ(stmt.rows[1][0].intValue, 2);
+    EXPECT_EQ(stmt.rows[1][1].stringValue, "Bob");
+    EXPECT_TRUE(SQLParser::isInsert("INSERT INTO projects (id) VALUES (1)"));
+}
+
+TEST(ParserTest, InsertRejectsMalformedValues) {
+    SQLParser p;
+    EXPECT_THROW(p.parseInsert("INSERT INTO projects (id) VALUES ()"),
+                 ParseError);
+    EXPECT_THROW(p.parseInsert("INSERT INTO projects (id) VALUES (1, 2)"),
+                 ParseError);
+}
+
+TEST(ParserTest, RejectsIntegerLiteralOverflow) {
+    SQLParser p;
+    EXPECT_THROW(
+        p.parseInsert("INSERT INTO projects (id) VALUES (9223372036854775808)"),
+        ParseError);
+}
+
+TEST(InsertValidationTest, RejectsValuesOutsideFHERange) {
+    TableSchema schema{"projects", {{"id", DataType::INT64},
+                                    {"name", DataType::STRING, 4}}};
+    SQLParser p;
+    auto negative = p.parseInsert(
+        "INSERT INTO projects (id, name) VALUES (-1, 'A')");
+    auto tooLarge = p.parseInsert(
+        "INSERT INTO projects (id, name) VALUES (129, 'A')");
+    auto tooLong = p.parseInsert(
+        "INSERT INTO projects (id, name) VALUES (1, 'ABCDE')");
+
+    EXPECT_THROW(validateInsert(negative, schema, 64), std::runtime_error);
+    EXPECT_THROW(validateInsert(tooLarge, schema, 64), std::runtime_error);
+    EXPECT_THROW(validateInsert(tooLong, schema, 64), std::runtime_error);
+}
+
+TEST(CatalogTest, PersistsAndLoadsTableSchemas) {
+    const auto root = fs::temp_directory_path() / "proto2_catalog_test";
+    const auto path = root / "nested" / "catalog.txt";
+    fs::remove_all(root);
+
+    Catalog original;
+    original.registerTable(TableSchema{
+        "projects",
+        {{"id", DataType::INT64}, {"name", DataType::STRING, 32}}});
+    original.save(path.string());
+
+    ASSERT_TRUE(fs::exists(path));
+    const auto loaded = Catalog::load(path.string());
+    ASSERT_TRUE(loaded.hasTable("projects"));
+    const auto& schema = loaded.getTable("projects");
+    ASSERT_EQ(schema.columns.size(), 2u);
+    EXPECT_EQ(schema.columns[0].name, "id");
+    EXPECT_EQ(schema.columns[0].type, DataType::INT64);
+    EXPECT_EQ(schema.columns[1].name, "name");
+    EXPECT_EQ(schema.columns[1].type, DataType::STRING);
+    EXPECT_EQ(schema.columns[1].maxLength, 32u);
+
+    fs::remove_all(root);
+}
+
+TEST(CatalogTest, MissingCatalogLoadsAsEmpty) {
+    const auto path =
+        fs::temp_directory_path() / "proto2_missing_catalog" / "catalog.txt";
+    fs::remove_all(path.parent_path());
+
+    const auto catalog = Catalog::load(path.string());
+
+    EXPECT_TRUE(catalog.tableNames().empty());
+}
+
+TEST(DDLTest, CreateTableRequestRoundTrip) {
+    CreateTableRequest original;
+    original.queryId = "ddl-test-1";
+    original.schema = TableSchema{
+        "projects",
+        {{"id", DataType::INT64}, {"name", DataType::STRING, 32}}};
+
+    const auto encoded = original.serialize();
+    const auto decoded = CreateTableRequest::deserialize(encoded);
+
+    EXPECT_EQ(decoded.queryId, original.queryId);
+    EXPECT_EQ(decoded.schema.tableId, "projects");
+    ASSERT_EQ(decoded.schema.columns.size(), 2u);
+    EXPECT_EQ(decoded.schema.columns[0].name, "id");
+    EXPECT_EQ(decoded.schema.columns[0].type, DataType::INT64);
+    EXPECT_EQ(decoded.schema.columns[1].name, "name");
+    EXPECT_EQ(decoded.schema.columns[1].type, DataType::STRING);
+    EXPECT_EQ(decoded.schema.columns[1].maxLength, 32u);
 }
 
 TEST(ParserTest, StringLiteral) {

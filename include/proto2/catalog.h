@@ -7,6 +7,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <string>
 
 namespace proto2 {
 
@@ -58,6 +59,16 @@ public:
             throw std::runtime_error("Table not found: " + id);
         return it->second;
     }
+    TableSchema& getTable(const std::string& id) {
+        auto it = tables_.find(id);
+        if (it == tables_.end())
+            throw std::runtime_error("Table not found: " + id);
+        return it->second;
+    }
+
+    std::vector<std::string> tableNames() const;
+    void save(const std::string& path) const;
+    static Catalog load(const std::string& path);
 
     bool hasColumn(const std::string& table, const std::string& column) const {
         return hasTable(table) && getTable(table).hasColumn(column);

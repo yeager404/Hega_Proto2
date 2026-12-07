@@ -17,14 +17,19 @@
 #include "proto2/query_executor.h"
 #include "proto2/query_validator.h"
 #include "proto2/transport.h"
+#include "proto2/ddl.h"
+#include "proto2/crypto_bundle.h"
 #include "proto1/storage.h"
 #include "proto1/fhe_runtime.h"
+#include "proto1/ingestion.h"
 
 #include <chrono>
+#include <algorithm>
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 
 namespace fs = std::filesystem;
 using namespace proto2;
@@ -33,14 +38,14 @@ static void printUsage(const char* prog) {
     std::cerr << "Usage: " << prog
               << " [--port PORT] [--data-dir DIR] [--keys-dir DIR]\n"
               << "  --port     TCP port to listen on (default: 7777)\n"
-              << "  --data-dir Encrypted database directory (default: ./server_data)\n"
-              << "  --keys-dir Server FHE keys directory (default: ./server_keys)\n";
+              << "  --data-dir Encrypted database directory (default: ./data/database)\n"
+              << "  --keys-dir Server FHE keys directory (default: ./data/keys)\n";
 }
 
 int main(int argc, char* argv[]) {
     uint16_t    port     = 7777;
-    std::string dataDir  = "./server_data";
-    std::string keysDir  = "./server_keys";
+    std::string dataDir  = "./data/database";
+    std::string keysDir  = "./data/keys";
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -85,7 +90,15 @@ int main(int argc, char* argv[]) {
     std::cout << "[Server] Storage loaded\n";
 
     // ── Build catalog ─────────────────────────────────────────────────────
-    Catalog catalog = makeEmployeesCatalog();
+    const auto catalogPath = (fs::path(dataDir) / "catalog.txt").string();
+    Catalog catalog = fs::exists(catalogPath)
+        ? Catalog::load(catalogPath) : makeEmployeesCatalog();
+    if (!catalog.hasTable("employees") || !catalog.hasTable("departments")) {
+        auto defaults = makeEmployeesCatalog();
+        for (const auto& name : defaults.tableNames())
+            if (!catalog.hasTable(name)) catalog.registerTable(defaults.getTable(name));
+        catalog.save(catalogPath);
+    }
     std::cout << "[Server] Catalog ready\n\n";
 
     // ── Build query handler ───────────────────────────────────────────────
@@ -119,9 +132,115 @@ int main(int argc, char* argv[]) {
 
         return batches;
     };
+    auto createHandler = [&](const CreateTableRequest& request) -> QueryResponse {
+        QueryResponse response;
+        response.queryId = request.queryId;
+        if (catalog.hasTable(request.schema.tableId)) {
+            response.errorMessage = "Table already exists: " + request.schema.tableId;
+            return response;
+        }
+        if (request.schema.tableId.empty() || request.schema.columns.empty()) {
+            response.errorMessage = "CREATE TABLE requires a name and columns";
+            return response;
+        }
+        std::unordered_set<std::string> columnNames;
+        for (const auto& column : request.schema.columns) {
+            if (column.name.empty() ||
+                !columnNames.insert(column.name).second) {
+                response.errorMessage = "CREATE TABLE contains duplicate or empty columns";
+                return response;
+            }
+            if (column.type == DataType::STRING &&
+                (column.maxLength == 0 || column.maxLength > 1024)) {
+                response.errorMessage = "STRING length must be between 1 and 1024";
+                return response;
+            }
+            if (column.type != DataType::INT64 && column.type != DataType::STRING) {
+                response.errorMessage = "Unsupported column type";
+                return response;
+            }
+        }
+        catalog.registerTable(request.schema);
+        catalog.save(catalogPath);
+        response.success = true;
+        return response;
+    };
+    auto insertHandler = [&](const InsertRequest& request) -> QueryResponse {
+        QueryResponse response;
+        response.queryId = request.queryId;
+        if (!catalog.hasTable(request.tableName)) {
+            response.errorMessage = "Table not found: " + request.tableName;
+            return response;
+        }
+        const auto& schema = catalog.getTable(request.tableName);
+        if (request.rowCount <= 0 ||
+            static_cast<uint64_t>(request.rowCount) > serverCtx->slotCount() ||
+            request.columns.empty()) {
+            response.errorMessage = request.rowCount <= 0
+                ? "INSERT requires at least one row"
+                : "INSERT row count exceeds one encrypted chunk capacity";
+            return response;
+        }
+        const auto expectedChunkId = [&]() {
+            uint32_t next = 0;
+            for (const auto& column : request.columns)
+                for (const auto& meta : storage->listChunks(request.tableName,
+                                                              column.meta.columnId))
+                    next = std::max(next, meta.chunkId + 1);
+            return next;
+        }();
+        const auto expectedRowStart = [&]() -> int64_t {
+            int64_t next = 0;
+            for (const auto& column : request.columns) {
+                const auto chunks = storage->listChunks(request.tableName,
+                                                         column.meta.columnId);
+                for (const auto& meta : chunks)
+                    next = std::max(next, meta.logicalRowStart + meta.logicalRowCount);
+            }
+            return next;
+        }();
+        std::unordered_set<std::string> seen;
+        std::unordered_set<std::string> expected;
+        for (const auto& schemaColumn : schema.columns) {
+            const size_t width = schemaColumn.type == DataType::STRING
+                ? schemaColumn.maxLength : 1;
+            for (size_t position = 0; position < width; ++position)
+                expected.insert(schemaColumn.type == DataType::STRING
+                    ? proto1::stringPhysicalColumn(schemaColumn.name, position)
+                    : schemaColumn.name);
+        }
+        for (auto& column : request.columns) {
+            if (!expected.count(column.meta.columnId)) {
+                response.errorMessage = "Unknown INSERT column: " + column.meta.columnId;
+                return response;
+            }
+            if (!seen.insert(column.meta.columnId).second ||
+                column.meta.tableId != request.tableName ||
+                column.meta.logicalRowCount != request.rowCount ||
+                column.meta.slotCount != serverCtx->slotCount() ||
+                column.meta.paramSetId != serverCtx->paramSetId() ||
+                column.ciphertexts.size() != 1) {
+                response.errorMessage = "Invalid encrypted INSERT column metadata";
+                return response;
+            }
+        }
+        if (seen.size() != expected.size()) {
+            response.errorMessage = "INSERT must include every table column";
+            return response;
+        }
+        for (const auto& column : request.columns) {
+            auto storedColumn = column;
+            storedColumn.meta.chunkId = expectedChunkId;
+            storedColumn.meta.logicalRowStart = expectedRowStart;
+            storage->putChunk(storedColumn);
+        }
+        response.success = true;
+        return response;
+    };
 
     // ── Start server ──────────────────────────────────────────────────────
-    TcpServerTransport server(port, handler);
+    TcpServerTransport server(port, handler, createHandler, insertHandler,
+                              serverCtx->keyCtxPtr(), CryptoBundle::load(keysDir));
     std::cout << "[Server] Started\n";
     server.serve(); // blocks
 

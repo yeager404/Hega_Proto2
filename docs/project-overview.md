@@ -146,6 +146,7 @@ The `proto2` implementation layer provides:
 - Client-side ordering and limiting.
 - Encrypted nested-loop INNER JOIN execution.
 - Terminal client and server programs.
+- Persistent `CREATE TABLE` catalog management.
 
 Important implementation files include:
 
@@ -349,7 +350,7 @@ Data is stored by table, column, partition, and chunk:
 For example:
 
 ```text
-server_data/
+data/database/
 ├── employees/
 │   ├── id/
 │   ├── age/
@@ -439,9 +440,7 @@ After changing either CSV file, rerun setup to regenerate the encrypted
 storage:
 
 ```bash
-./bin/prototype2_client --setup \
-    --keys-dir /tmp/p2_keys \
-    --data-dir /tmp/p2_data
+./bin/prototype2_client --setup
 ```
 
 The running server must then use the regenerated keys and data directory.
@@ -565,6 +564,8 @@ LIMIT n;
 
 The parser also understands:
 
+- `CREATE TABLE` with `INT64` and `STRING(n)` columns
+- `INSERT INTO ... VALUES` with encrypted integer and ASCII string values
 - `SELECT *`
 - Table aliases
 - `AS`
@@ -581,6 +582,42 @@ terminator before executing the query. Newline formatting is for readability;
 the newline itself is not a SQL execution boundary.
 
 ### 9.1.1 Supported query forms
+
+#### Table creation
+
+```sql
+CREATE TABLE projects (
+    id INT64,
+    name STRING(32),
+    budget INT64
+);
+```
+
+Table creation is a metadata operation. The client sends the schema to the
+server, the server checks for duplicate names, updates the persistent catalog,
+and reports success or failure. The schema survives server restarts.
+
+#### Row insertion
+
+```sql
+INSERT INTO projects (id, name, budget)
+VALUES (1, 'Alpha', 1000);
+```
+
+The client converts each row into the same physical column chunks used by the
+seed data, encrypts every value, and sends ciphertext bytes plus non-sensitive
+storage metadata. The server validates the metadata and persists the chunks
+without access to plaintext values. A statement currently contains at most one
+ciphertext chunk and must specify every column.
+Integer values are restricted to `[0, 128]` for the configured BFV comparison
+scheme, strings must be 7-bit ASCII and fit their declared width, and integer
+literal overflow is rejected before encryption.
+
+Every networked request carries the fixed database crypto bundle: BFV context
+bytes, public key, evaluation/relinearization key, and parameter metadata.
+The server compares the received non-secret bundle with its fixed database
+bundle before execution. The private key is client-only and is never serialized
+or transmitted.
 
 The current SQL surface is intentionally narrow but covers the following query
 families.
@@ -1274,26 +1311,19 @@ cmake --build . -j$(nproc)
 Generate keys and encrypted storage:
 
 ```bash
-./bin/prototype2_client --setup \
-    --keys-dir /tmp/p2_keys \
-    --data-dir /tmp/p2_data
+./bin/prototype2_client --setup
 ```
 
 Start the server:
 
 ```bash
-./bin/prototype2_server \
-    --keys-dir /tmp/p2_keys \
-    --data-dir /tmp/p2_data \
-    --port 7777
+./bin/prototype2_server --port 7777
 ```
 
 Start the client:
 
 ```bash
-./bin/prototype2_client \
-    --keys-dir /tmp/p2_keys \
-    --port 7777
+./bin/prototype2_client --port 7777
 ```
 
 Run tests:

@@ -21,6 +21,10 @@
 #include "proto2/result_decoder.h"
 #include "proto2/semantic.h"
 #include "proto2/transport.h"
+#include "proto2/ddl.h"
+#include "proto2/insert.h"
+#include "proto2/crypto_limits.h"
+#include "proto2/crypto_bundle.h"
 #include "proto1/fhe_runtime.h"
 #include "proto1/ingestion.h"
 #include "proto1/storage.h"
@@ -53,17 +57,41 @@ static void runSetup(const std::string& keysDir, const std::string& dataDir) {
     params.multiplicativeDepth = 12;
     params.ringDimension       = 128;
 
-    std::cout << "[Setup] Generating FHE keys (BFV p=257 depth=12 N=128)...\n";
     auto t0 = Clock::now();
-    auto clientCtx = ClientCryptoContext::create(params);
+    const bool keysExist = fs::exists(fs::path(keysDir) / "cryptocontext.bin") &&
+                           fs::exists(fs::path(keysDir) / "key-public.bin") &&
+                           fs::exists(fs::path(keysDir) / "key-eval-mult.bin") &&
+                           fs::exists(fs::path(keysDir) / "client/key-private.bin");
+    const bool dataExists = fs::exists(dataDir) &&
+        fs::directory_iterator(dataDir) != fs::directory_iterator{};
+    const bool anyKeyMaterial = fs::exists(keysDir) &&
+        (fs::exists(fs::path(keysDir) / "cryptocontext.bin") ||
+         fs::exists(fs::path(keysDir) / "key-public.bin") ||
+         fs::exists(fs::path(keysDir) / "key-eval-mult.bin") ||
+         fs::exists(fs::path(keysDir) / "client/key-private.bin"));
+    if (anyKeyMaterial && !keysExist)
+        throw std::runtime_error(
+            "An incomplete keyset exists; refusing to replace key material");
+    if (!keysExist && dataExists)
+        throw std::runtime_error(
+            "Encrypted data exists but the complete keyset is missing; "
+            "refusing to generate a new keyset");
+    std::shared_ptr<ClientCryptoContext> clientCtx;
+    if (keysExist) {
+        std::cout << "[Setup] Existing FHE keys found; reusing them.\n";
+        clientCtx = ClientCryptoContext::load(keysDir);
+    } else {
+        std::cout << "[Setup] Generating FHE keys (BFV p=257 depth=12 N=128)...\n";
+        clientCtx = ClientCryptoContext::create(params);
+        fs::create_directories(keysDir);
+        clientCtx->saveKeys(keysDir);
+    }
     auto t1 = Clock::now();
     std::cout << "[Setup] Key generation: "
               << std::chrono::duration_cast<std::chrono::milliseconds>(t1-t0).count()
               << " ms\n";
     std::cout << "[Setup] Slot count: " << clientCtx->slotCount() << "\n";
 
-    fs::create_directories(keysDir);
-    clientCtx->saveKeys(keysDir);
     std::cout << "[Setup] Server keys saved to: " << keysDir << "\n";
 
     const fs::path bundledCsv = fs::path(PROTO2_SOURCE_DIR) / "data.csv";
@@ -84,9 +112,16 @@ static void runSetup(const std::string& keysDir, const std::string& dataDir) {
     fs::create_directories(dataDir);
     auto storage = proto1::makeFilesystemStorage(dataDir, clientCtx->keyCtxPtr());
 
-    std::cout << "[Setup] Encrypting employees dataset...\n";
     auto t2 = Clock::now();
-    proto1::ingestCSV(tmpCsv.string(), schema, 1, clientCtx->keyCtx(), *storage);
+    const bool employeesStored = fs::exists(fs::path(dataDir) / "employees" / "id");
+    const bool departmentsStored = fs::exists(fs::path(dataDir) / "departments" / "id");
+    Catalog catalog = fs::exists(fs::path(dataDir) / "catalog.txt")
+        ? Catalog::load((fs::path(dataDir) / "catalog.txt").string())
+        : makeEmployeesCatalog();
+    if (!employeesStored) {
+        std::cout << "[Setup] Encrypting employees dataset...\n";
+        proto1::ingestCSV(tmpCsv.string(), schema, 1, clientCtx->keyCtx(), *storage);
+    }
     const auto departmentsCsv = fs::path(PROTO2_SOURCE_DIR) / "departments.csv";
     if (!fs::exists(departmentsCsv))
         throw std::runtime_error("Dataset not found: " + departmentsCsv.string());
@@ -96,8 +131,17 @@ static void runSetup(const std::string& keysDir, const std::string& dataDir) {
     auto departmentsTmp = fs::temp_directory_path() / "proto2_departments.csv";
     fs::copy_file(departmentsCsv, departmentsTmp,
                   fs::copy_options::overwrite_existing);
-    proto1::ingestCSV(departmentsTmp.string(), departmentSchema, 1,
-                      clientCtx->keyCtx(), *storage);
+    if (!departmentsStored)
+        proto1::ingestCSV(departmentsTmp.string(), departmentSchema, 1,
+                          clientCtx->keyCtx(), *storage);
+    catalog = makeEmployeesCatalog();
+    if (fs::exists(fs::path(dataDir) / "catalog.txt")) {
+        auto persisted = Catalog::load((fs::path(dataDir) / "catalog.txt").string());
+        for (const auto& name : persisted.tableNames())
+            if (!catalog.hasTable(name))
+                catalog.registerTable(persisted.getTable(name));
+    }
+    catalog.save((fs::path(dataDir) / "catalog.txt").string());
     fs::remove(departmentsTmp);
     auto t3 = Clock::now();
     std::cout << "[Setup] Encryption + storage: "
@@ -345,6 +389,104 @@ static void executeQuery(const std::string& sql,
     metrics.print();
 }
 
+static void executeCreateTable(const std::string& sql,
+                               TcpClientTransport& transport,
+                               Catalog& catalog,
+                               const std::string& catalogPath) {
+    CreateTableStatement statement = SQLParser().parseCreateTable(sql);
+    if (catalog.hasTable(statement.schema.tableId)) {
+        std::cout << "Error: Table already exists: "
+                  << statement.schema.tableId << "\n";
+        return;
+    }
+    CreateTableRequest request;
+    request.queryId = makeQueryId();
+    request.schema = statement.schema;
+    std::cout << "\n[DDL] Creating table " << request.schema.tableId << "...\n";
+    auto response = transport.sendCreateTable(request);
+    if (!response.success) {
+        std::cout << "Error: Server: " << response.errorMessage << "\n";
+        return;
+    }
+    catalog.registerTable(request.schema);
+    catalog.save(catalogPath);
+    std::cout << "[DDL] Table created: " << request.schema.tableId << "\n";
+}
+
+static void executeInsert(const std::string& sql,
+                          ClientCryptoContext& clientCtx,
+                          TcpClientTransport& transport,
+                          const Catalog& catalog) {
+    const auto statement = SQLParser().parseInsert(sql);
+    if (!catalog.hasTable(statement.tableName))
+        throw ParseError("Table not found: " + statement.tableName);
+    const auto& schema = catalog.getTable(statement.tableName);
+    try {
+        validateInsert(statement, schema, clientCtx.slotCount());
+    } catch (const std::runtime_error& error) {
+        throw ParseError(error.what());
+    }
+
+    std::vector<size_t> columnIndexes;
+    for (const auto& name : statement.columns) {
+        size_t index = 0;
+        while (index < schema.columns.size() && schema.columns[index].name != name)
+            ++index;
+        columnIndexes.push_back(index);
+    }
+
+    int64_t insertedRows = 0;
+    for (const auto& row : statement.rows) {
+        InsertRequest request;
+        request.queryId = makeQueryId();
+        request.tableName = statement.tableName;
+        request.rowCount = 1;
+
+        for (size_t physicalIndex = 0; physicalIndex < schema.columns.size(); ++physicalIndex) {
+            const auto& column = schema.columns[physicalIndex];
+            const auto source = std::find(columnIndexes.begin(), columnIndexes.end(),
+                                          physicalIndex);
+            if (source == columnIndexes.end())
+                throw ParseError("INSERT column mapping is incomplete");
+            const size_t sourceIndex = static_cast<size_t>(
+                std::distance(columnIndexes.begin(), source));
+            const size_t width = column.type == DataType::STRING ? column.maxLength : 1;
+            for (size_t position = 0; position < width; ++position) {
+                proto1::PlaintextVector values;
+                const auto& value = row[sourceIndex];
+                int64_t encoded = 0;
+                if (column.type == DataType::STRING) {
+                    if (position < value.stringValue.size())
+                        encoded = static_cast<unsigned char>(value.stringValue[position]);
+                } else {
+                    encoded = value.intValue;
+                }
+                values.values.push_back(encoded);
+                values.values.resize(clientCtx.slotCount(), 0);
+
+                proto1::EncryptedColumnChunk chunk;
+                chunk.meta.tableId = statement.tableName;
+                chunk.meta.columnId = column.type == DataType::STRING
+                    ? proto1::stringPhysicalColumn(column.name, position) : column.name;
+                chunk.meta.paramSetId = clientCtx.paramSetId();
+                chunk.meta.keyId = "key-0";
+                chunk.meta.slotCount = clientCtx.slotCount();
+                chunk.meta.ciphertextCount = 1;
+                chunk.meta.logicalRowCount = request.rowCount;
+                chunk.ciphertexts.push_back(clientCtx.keyCtxPtr()->encrypt(values));
+                request.columns.push_back(std::move(chunk));
+            }
+        }
+
+        const auto response = transport.sendInsert(request);
+        if (!response.success)
+            throw std::runtime_error("Server: " + response.errorMessage);
+        ++insertedRows;
+    }
+    std::cout << "[DML] Inserted " << insertedRows << " row(s) into "
+              << statement.tableName << "\n";
+}
+
 static bool hasStatementTerminator(const std::string& sql) {
     bool inString = false;
     for (size_t i = 0; i < sql.size(); ++i) {
@@ -362,8 +504,8 @@ static bool hasStatementTerminator(const std::string& sql) {
 int main(int argc, char* argv[]) {
     std::string host    = "127.0.0.1";
     uint16_t    port    = 7777;
-    std::string keysDir = "./server_keys";
-    std::string dataDir = "./server_data";
+    std::string keysDir = "./data/keys";
+    std::string dataDir = "./data/database";
     bool        setup   = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -402,8 +544,18 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    Catalog catalog = makeEmployeesCatalog();
-    TcpClientTransport transport(host, port);
+    const auto catalogPath = (fs::path(dataDir) / "catalog.txt").string();
+    Catalog catalog = fs::exists(catalogPath)
+        ? Catalog::load(catalogPath) : makeEmployeesCatalog();
+    if (!catalog.hasTable("employees") || !catalog.hasTable("departments")) {
+        auto defaults = makeEmployeesCatalog();
+        for (const auto& name : defaults.tableNames())
+            if (!catalog.hasTable(name)) catalog.registerTable(defaults.getTable(name));
+    }
+    fs::create_directories(dataDir);
+    catalog.save(catalogPath);
+    CryptoBundle cryptoBundle = CryptoBundle::load(keysDir);
+    TcpClientTransport transport(host, port, std::move(cryptoBundle));
 
     std::cout << "[Client] Server: " << host << ":" << port << "\n"
               << "[Client] Type SQL queries. 'exit' or Ctrl-D to quit.\n\n";
@@ -421,13 +573,22 @@ int main(int argc, char* argv[]) {
         if (!hasStatementTerminator(sql)) continue;
 
         try {
-            SQLParser testParser;
-            testParser.parse(sql);
-            executeQuery(sql, *clientCtx, transport, catalog);
+            if (SQLParser::isCreateTable(sql))
+                executeCreateTable(sql, transport, catalog, catalogPath);
+            else if (SQLParser::isInsert(sql))
+                executeInsert(sql, *clientCtx, transport, catalog);
+            else {
+                SQLParser testParser;
+                testParser.parse(sql);
+                executeQuery(sql, *clientCtx, transport, catalog);
+            }
             sql.clear();
         } catch (ParseError& e) {
             std::string msg = e.what();
             std::cout << "Error: " << msg << "\n";
+            sql.clear();
+        } catch (const std::exception& e) {
+            std::cout << "Error: " << e.what() << "\n";
             sql.clear();
         }
     }

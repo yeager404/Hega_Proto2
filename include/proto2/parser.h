@@ -2,6 +2,7 @@
 // Minimal recursive-descent SQL parser.
 // Supports: SELECT col_list FROM table [INNER] JOIN table [AS alias] ON expr
 // [WHERE expr] [ORDER BY col_list] [LIMIT n]
+// CREATE TABLE name (column INT64|STRING(n), ...).
 // Expressions: =, !=, >, <, >=, <=, AND, OR, NOT, integer literals, column refs.
 
 #include "proto2/ast.h"
@@ -18,6 +19,10 @@ class SQLParser {
 public:
     // Parse a single SELECT statement. Throws ParseError on failure.
     SelectStatement parse(const std::string& sql);
+    CreateTableStatement parseCreateTable(const std::string& sql);
+    InsertStatement parseInsert(const std::string& sql);
+    static bool isCreateTable(const std::string& sql);
+    static bool isInsert(const std::string& sql);
 
 private:
     std::string src_;
@@ -38,6 +43,8 @@ private:
 
     // Parser
     SelectStatement parseSelect();
+    CreateTableStatement parseCreate();
+    InsertStatement parseInsertStatement();
     TableRef parseTableRef();
     std::vector<std::string> parseProjectionList();
     std::vector<OrderByColumn> parseOrderByList();

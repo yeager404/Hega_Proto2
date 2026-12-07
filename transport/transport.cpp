@@ -12,6 +12,7 @@
 
 #include <cereal/archives/binary.hpp>
 #include <cereal/types/string.hpp>
+#include <cereal/types/vector.hpp>
 
 #include <cstring>
 #include <sstream>
@@ -99,8 +100,31 @@ TcpServerTransport::recvFrame(int fd) {
 
 // ── TcpClientTransport ────────────────────────────────────────────────────
 
-TcpClientTransport::TcpClientTransport(const std::string& host, uint16_t port)
-    : host_(host), port_(port) {}
+namespace {
+std::vector<uint8_t> envelope(const CryptoBundle& bundle,
+                              const std::vector<uint8_t>& payload) {
+    std::ostringstream out(std::ios::binary);
+    cereal::BinaryOutputArchive ar(out);
+    const auto bundleBytes = bundle.serialize();
+    ar(bundleBytes, payload);
+    const auto value = out.str();
+    return {value.begin(), value.end()};
+}
+
+std::pair<CryptoBundle, std::vector<uint8_t>>
+openEnvelope(const std::vector<uint8_t>& bytes) {
+    std::string input(bytes.begin(), bytes.end());
+    std::istringstream in(input, std::ios::binary);
+    cereal::BinaryInputArchive ar(in);
+    std::vector<uint8_t> bundleBytes, payload;
+    ar(bundleBytes, payload);
+    return {CryptoBundle::deserialize(bundleBytes), std::move(payload)};
+}
+}
+
+TcpClientTransport::TcpClientTransport(const std::string& host, uint16_t port,
+                                       CryptoBundle cryptoBundle)
+    : host_(host), port_(port), cryptoBundle_(std::move(cryptoBundle)) {}
 
 TcpClientTransport::~TcpClientTransport() = default;
 
@@ -133,7 +157,7 @@ QueryResponse TcpClientTransport::sendQuery(
     try {
         // Send query request
         auto pkgBytes = pkg.serialize();
-        sendFrame(fd, MsgType::QueryRequest, pkgBytes);
+        sendFrame(fd, MsgType::QueryRequest, envelope(cryptoBundle_, pkgBytes));
 
         // Receive response header
         auto [type1, payload1] = recvFrame(fd);
@@ -142,6 +166,7 @@ QueryResponse TcpClientTransport::sendQuery(
             ::close(fd);
             return {false, err, 0, pkg.queryId};
         }
+
         if (type1 != MsgType::QueryResponse)
             throw std::runtime_error("Transport: expected QueryResponse");
 
@@ -176,10 +201,70 @@ QueryResponse TcpClientTransport::sendQuery(
     }
 }
 
+QueryResponse TcpClientTransport::sendCreateTable(
+    const CreateTableRequest& request) {
+    int fd = connectSocket();
+    try {
+        sendFrame(fd, MsgType::CreateTableRequest,
+                  envelope(cryptoBundle_, request.serialize()));
+        auto [type, payload] = recvFrame(fd);
+        if (type == MsgType::Error)
+            return {false, std::string(payload.begin(), payload.end()), 0,
+                    request.queryId};
+        if (type != MsgType::CreateTableResponse)
+            throw std::runtime_error("Transport: expected CreateTableResponse");
+
+        std::string s(payload.begin(), payload.end());
+        std::istringstream in(s, std::ios::binary);
+        QueryResponse response;
+        cereal::BinaryInputArchive ar(in);
+        ar(response.success, response.errorMessage, response.batchCount,
+           response.queryId);
+        ::close(fd);
+        return response;
+    } catch (...) {
+        ::close(fd);
+        throw;
+    }
+}
+
+QueryResponse TcpClientTransport::sendInsert(const InsertRequest& request) {
+    int fd = connectSocket();
+    try {
+        sendFrame(fd, MsgType::InsertRequest,
+                  envelope(cryptoBundle_, request.serialize()));
+        auto [type, payload] = recvFrame(fd);
+        if (type == MsgType::Error)
+            return {false, std::string(payload.begin(), payload.end()), 0,
+                    request.queryId};
+        if (type != MsgType::InsertResponse)
+            throw std::runtime_error("Transport: expected InsertResponse");
+        std::string s(payload.begin(), payload.end());
+        std::istringstream in(s, std::ios::binary);
+        QueryResponse response;
+        cereal::BinaryInputArchive ar(in);
+        ar(response.success, response.errorMessage, response.batchCount,
+           response.queryId);
+        ::close(fd);
+        return response;
+    } catch (...) {
+        ::close(fd);
+        throw;
+    }
+}
+
 // ── TcpServerTransport ────────────────────────────────────────────────────
 
-TcpServerTransport::TcpServerTransport(uint16_t port, QueryHandler handler)
-    : port_(port), handler_(std::move(handler)) {}
+TcpServerTransport::TcpServerTransport(uint16_t port, QueryHandler handler,
+                                       CreateTableHandler createHandler,
+                                       InsertHandler insertHandler,
+                                       std::shared_ptr<proto1::FHEKeyContext> cryptoContext,
+                                       CryptoBundle cryptoBundle)
+    : port_(port), handler_(std::move(handler)),
+      createHandler_(std::move(createHandler)),
+      insertHandler_(std::move(insertHandler)),
+      cryptoContext_(std::move(cryptoContext)),
+      cryptoBundle_(std::move(cryptoBundle)) {}
 
 TcpServerTransport::~TcpServerTransport() {
     stop();
@@ -232,6 +317,44 @@ void TcpServerTransport::serve() {
 void TcpServerTransport::handleClient(int clientFd) {
     try {
         auto [type, payload] = recvFrame(clientFd);
+        if (type == MsgType::QueryRequest || type == MsgType::CreateTableRequest ||
+            type == MsgType::InsertRequest) {
+            auto [receivedBundle, innerPayload] = openEnvelope(payload);
+            if (!receivedBundle.matches(cryptoBundle_)) {
+                const std::string error = "Incompatible client cryptographic context";
+                sendFrame(clientFd, MsgType::Error,
+                          std::vector<uint8_t>(error.begin(), error.end()));
+                return;
+            }
+            payload = std::move(innerPayload);
+        }
+        if (type == MsgType::CreateTableRequest) {
+            if (!createHandler_) throw std::runtime_error("CREATE TABLE is unavailable");
+            const auto request = CreateTableRequest::deserialize(payload);
+            QueryResponse response = createHandler_(request);
+            std::ostringstream oss(std::ios::binary);
+            cereal::BinaryOutputArchive ar(oss);
+            ar(response.success, response.errorMessage, response.batchCount, response.queryId);
+            const auto s = oss.str();
+            sendFrame(clientFd, MsgType::CreateTableResponse,
+                      std::vector<uint8_t>(s.begin(), s.end()));
+            return;
+        }
+        if (type == MsgType::InsertRequest) {
+            if (!insertHandler_) throw std::runtime_error("INSERT is unavailable");
+            if (!cryptoContext_)
+                throw std::runtime_error("INSERT crypto context is unavailable");
+            const auto request = InsertRequest::deserialize(payload, *cryptoContext_);
+            QueryResponse response = insertHandler_(request);
+            std::ostringstream oss(std::ios::binary);
+            cereal::BinaryOutputArchive ar(oss);
+            ar(response.success, response.errorMessage, response.batchCount,
+               response.queryId);
+            const auto s = oss.str();
+            sendFrame(clientFd, MsgType::InsertResponse,
+                      std::vector<uint8_t>(s.begin(), s.end()));
+            return;
+        }
         if (type != MsgType::QueryRequest) {
             std::string err = "Expected QueryRequest";
             std::vector<uint8_t> errBytes(err.begin(), err.end());
